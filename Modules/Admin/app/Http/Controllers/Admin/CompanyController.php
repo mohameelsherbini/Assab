@@ -8,12 +8,16 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
+use Laravel\Sanctum\PersonalAccessToken;
 use Modules\Admin\Exceptions\AsabException;
 use Modules\Admin\Http\Controllers\AsabController;
+use Modules\Admin\Models\AdminSession;
 use Modules\Admin\Models\AsabBrand;
 use Modules\Admin\Models\AsabCompany;
 use Modules\Admin\Models\AsabRestaurant;
 use Modules\Admin\Models\AsabUser;
+use Modules\Admin\Models\CompanySettings;
+use Modules\Admin\Models\CompanyUser;
 use Modules\Admin\Models\Plan;
 use Modules\Admin\Notifications\SubscriptionReminderNotification;
 use Modules\Admin\Notifications\UserPasswordResetNotification;
@@ -32,6 +36,10 @@ class CompanyController extends AsabController
         return $this->run(function () use ($request) {
             $perPage = min((int) $request->query('pageSize', 20), 100);
             $q = AsabCompany::query();
+
+            if (($companyIds = $this->tenantCompanyIds()) !== null) {
+                $q->whereIn('id', $companyIds);
+            }
 
             if ($search = $request->query('search')) {
                 $q->where('name', 'like', "%{$search}%");
@@ -66,6 +74,15 @@ class CompanyController extends AsabController
     public function store(Request $request, CompanyProvisioningService $provisioning, CredentialMailer $mailer): JsonResponse
     {
         return $this->run(function () use ($request, $provisioning, $mailer) {
+            if ($this->tenantCompanyIds() !== null) {
+                throw new AsabException(
+                    'FORBIDDEN',
+                    'Global admin authority is required to create companies',
+                    'يلزم صلاحية مدير النظام العام لإنشاء شركة',
+                    403,
+                );
+            }
+
             $data = $request->validate([
                 'name' => 'required|string|max:200',
                 'logo' => 'nullable|string|max:255',
@@ -130,6 +147,17 @@ class CompanyController extends AsabController
                 // Provision authoritative subscription (SUB-01 / BE-11: no invoices created)
                 $provisioning->provisionSubscription($company, $data['plan'], $billingCycle);
 
+                CompanySettings::firstOrCreate(
+                    ['company_id' => $company->id],
+                    [
+                        'legal_name' => $company->name,
+                        'display_name' => $company->name,
+                        'primary_city' => $company->city,
+                        'email' => $company->contact_email,
+                        'phone' => $company->contact_phone,
+                    ],
+                );
+
                 return [$company, $adminBundle];
             });
 
@@ -146,13 +174,13 @@ class CompanyController extends AsabController
 
     public function show(string $id): JsonResponse
     {
-        return $this->run(fn () => $this->ok($this->present(AsabCompany::findOrFail($id))));
+        return $this->run(fn () => $this->ok($this->present($this->findScopedCompany($id))));
     }
 
     public function update(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $data = $request->validate([
                 'name' => 'sometimes|string|max:200',
                 'contactName' => 'sometimes|string|max:200',
@@ -185,7 +213,12 @@ class CompanyController extends AsabController
     public function destroy(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            AsabCompany::findOrFail($id)->delete();
+            $scoped = $this->findScopedCompany($id);
+            DB::transaction(function () use ($scoped) {
+                $company = AsabCompany::whereKey($scoped->id)->lockForUpdate()->firstOrFail();
+                $this->revokeCompanySessionsAndTokens($company->id);
+                $company->delete();
+            });
 
             return $this->noContent();
         });
@@ -204,8 +237,16 @@ class CompanyController extends AsabController
     private function setStatus(string $id, string $status): JsonResponse
     {
         return $this->run(function () use ($id, $status) {
-            $company = AsabCompany::findOrFail($id);
-            $company->update(['status' => $status]);
+            $scoped = $this->findScopedCompany($id);
+            $company = DB::transaction(function () use ($scoped, $status) {
+                $company = AsabCompany::whereKey($scoped->id)->lockForUpdate()->firstOrFail();
+                $company->update(['status' => $status]);
+                if ($status === 'suspended') {
+                    $this->revokeCompanySessionsAndTokens($company->id);
+                }
+
+                return $company;
+            });
 
             // Notify the company's dashboard in real time when it is suspended (spec §8).
             if ($status === 'suspended') {
@@ -219,11 +260,77 @@ class CompanyController extends AsabController
         });
     }
 
+    /**
+     * Revoke all dashboard sessions, tokens, and linked mobile tokens scoped to
+     * this company without touching sessions/memberships in other companies.
+     */
+    private function revokeCompanySessionsAndTokens(string $companyId): void
+    {
+        $sessions = AdminSession::where('company_id', $companyId)
+            ->whereNull('revoked_at')
+            ->orderBy('id', 'asc')
+            ->lockForUpdate()
+            ->get();
+
+        $tokenIds = [];
+        foreach ($sessions as $session) {
+            $session->update(['revoked_at' => now()]);
+            foreach (['current_access_token_id', 'current_refresh_token_id', 'legacy_access_token_id'] as $col) {
+                if ($session->{$col}) {
+                    $tokenIds[] = $session->{$col};
+                }
+            }
+        }
+
+        $sessionIds = $sessions->pluck('id')->all();
+        if ($sessionIds !== []) {
+            $familyTokenIds = PersonalAccessToken::whereIn('session_id', $sessionIds)->pluck('id')->all();
+            $tokenIds = array_merge($tokenIds, $familyTokenIds);
+        }
+
+        if ($tokenIds !== []) {
+            $tokenIds = array_values(array_unique($tokenIds));
+            sort($tokenIds);
+            PersonalAccessToken::whereIn('id', $tokenIds)
+                ->orderBy('id', 'asc')
+                ->lockForUpdate()
+                ->get()
+                ->each->delete();
+        }
+
+        $userIds = CompanyUser::where('company_id', $companyId)->pluck('user_id')->all();
+        $primaryUserIds = AsabUser::withoutGlobalScope('tenant')
+            ->where('company_id', $companyId)
+            ->pluck('id')
+            ->all();
+        $allUserIds = array_values(array_unique(array_merge($userIds, $primaryUserIds)));
+
+        $credentials = app(CredentialSyncService::class);
+        foreach ($allUserIds as $userId) {
+            $user = AsabUser::withoutGlobalScope('tenant')->whereKey($userId)->first();
+            if (! $user) {
+                continue;
+            }
+            $hasOtherActiveCompany = CompanyUser::where('user_id', $userId)
+                ->where('company_id', '!=', $companyId)
+                ->where('status', 'active')
+                ->exists();
+            if (! $hasOtherActiveCompany) {
+                PersonalAccessToken::where('tokenable_id', $userId)
+                    ->whereNull('session_id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->each->delete();
+            }
+            $credentials->revokeMobileForCompany($user, $companyId);
+        }
+    }
+
     public function upgrade(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
             $data = $request->validate(['plan' => 'required|in:Basic,Professional,Enterprise']);
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $company->update([
                 'plan' => $data['plan'],
                 'max_branches' => $this->planLimit($data['plan'], 'branches'),
@@ -236,14 +343,14 @@ class CompanyController extends AsabController
 
     public function modules(string $id): JsonResponse
     {
-        return $this->run(fn () => $this->ok(['modules' => AsabCompany::findOrFail($id)->modules ?? []]));
+        return $this->run(fn () => $this->ok(['modules' => $this->findScopedCompany($id)->modules ?? []]));
     }
 
     public function updateModules(Request $request, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $id) {
             $data = $request->validate(['modules' => 'required|array']);
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $company->update(['modules' => $data['modules']]);
 
             return $this->ok(['modules' => $company->modules]);
@@ -253,7 +360,7 @@ class CompanyController extends AsabController
     public function usage(string $id): JsonResponse
     {
         return $this->run(function () use ($id) {
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $branchCount = $this->companyBranchCount($company->id);
             $userCount = \Modules\Admin\Models\AsabUser::where('company_id', $company->id)->count();
 
@@ -272,7 +379,7 @@ class CompanyController extends AsabController
     {
         return $this->run(function () use ($request, $credentials, $mailer, $auth, $id) {
             $data = $request->validate(['notify' => 'sometimes|boolean']);
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $admin = $this->resolveCompanyAdmin($company);
             if (! $admin) {
                 throw new AsabException('NOT_FOUND', 'Company has no admin account', 'لا يوجد حساب مدير لهذه الشركة', 404);
@@ -312,7 +419,7 @@ class CompanyController extends AsabController
     public function impersonate(Request $request, AuditService $audit, string $id): JsonResponse
     {
         return $this->run(function () use ($request, $audit, $id) {
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $admin = $this->resolveCompanyAdmin($company);
             if (! $admin) {
                 throw new AsabException('NOT_FOUND', 'Company has no admin account', 'لا يوجد حساب مدير لهذه الشركة', 404);
@@ -353,7 +460,7 @@ class CompanyController extends AsabController
                 'message' => 'sometimes|nullable|string|max:500',
             ]);
 
-            $company = AsabCompany::findOrFail($id);
+            $company = $this->findScopedCompany($id);
             $channels = array_values(array_unique($data['channels']));
             $message = $data['message'] ?? 'تذكير بتجديد اشتراك '.$company->name;
             $sentAt = now();
@@ -374,6 +481,22 @@ class CompanyController extends AsabController
 
             return $this->ok(['ok' => true, 'sentAt' => $sentAt->toIso8601String(), 'channels' => $channels]);
         });
+    }
+
+    private function findScopedCompany(string $id): AsabCompany
+    {
+        $company = AsabCompany::findOrFail($id);
+        $allowed = $this->tenantCompanyIds();
+        if ($allowed !== null && ! in_array($company->id, $allowed, true)) {
+            throw new AsabException(
+                'FORBIDDEN',
+                'You do not have permission to access this company',
+                'ليس لديك صلاحية للوصول إلى هذه الشركة',
+                403,
+            );
+        }
+
+        return $company;
     }
 
     /**
