@@ -6,6 +6,7 @@ use App\Support\ShiftFinancialCalculator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Modules\Admin\Http\Controllers\AsabController;
 use Modules\Admin\Models\AsabAccountantRestaurantModule;
 use Modules\Admin\Models\AsabUser;
@@ -212,19 +213,48 @@ class OperationController extends AsabController
             $rows = Attachment::where('owner_id', $op->id)
                 ->orderBy('uploaded_at')
                 ->get()
-                ->map(fn (Attachment $a) => [
-                    'id' => $a->id,
-                    'filename' => $a->filename,
-                    'mimeType' => $a->mime_type,
-                    'size' => $a->size,
-                    'publicUrl' => $a->public_url,
-                    'label' => $a->label,
-                    'verifiedAt' => optional($a->verified_at)->toIso8601String(),
-                    'uploadedAt' => optional($a->uploaded_at)->toIso8601String(),
-                ])->all();
+                ->map(function (Attachment $a) use ($op) {
+                    $isPrivateLocal = $a->storage_key && Storage::disk('local')->exists($a->storage_key);
+
+                    return [
+                        'id' => $a->id,
+                        'filename' => $a->filename,
+                        'mimeType' => $a->mime_type,
+                        'size' => $a->size,
+                        'publicUrl' => $isPrivateLocal ? null : $a->public_url,
+                        'downloadUrl' => "/api/v1/operations/{$op->id}/attachments/{$a->id}/download",
+                        'label' => $a->label,
+                        'verifiedAt' => optional($a->verified_at)->toIso8601String(),
+                        'uploadedAt' => optional($a->uploaded_at)->toIso8601String(),
+                    ];
+                })->all();
 
             return $this->listResponse($rows, ['total' => count($rows)]);
         });
+    }
+
+    /**
+     * GET /operations/{id}/attachments/{attachmentId}/download — private authorized stream.
+     */
+    public function downloadAttachment(string $id, string $attachmentId)
+    {
+        $op = $this->find($id);
+        $att = Attachment::where('owner_id', $op->id)->whereKey($attachmentId)->firstOrFail();
+
+        $key = (string) $att->storage_key;
+        $disk = $key !== '' && Storage::disk('local')->exists($key)
+            ? 'local'
+            : ($key !== '' && Storage::disk('public')->exists($key) ? 'public' : null);
+
+        if ($disk === null) {
+            abort(404, 'Attachment not found');
+        }
+
+        return Storage::disk($disk)->response(
+            $key,
+            basename((string) $att->filename),
+            ['Cache-Control' => 'private, no-store', 'X-Content-Type-Options' => 'nosniff'],
+        );
     }
 
     public function approve(Request $request, string $id): JsonResponse
@@ -528,7 +558,46 @@ class OperationController extends AsabController
 
         $ctx = app(TenantContext::class);
         $user = request()->user();
-        if ($ctx->isAdmin || $ctx->roleKey !== 'accountant' || ! $user) {
+        if ($ctx->isAdmin || ! $user) {
+            return $query;
+        }
+
+        if ($ctx->roleKey === 'supplier') {
+            $query->where('module_key', 'purchases');
+            if ($ctx->moduleKeys !== []) {
+                $query->whereIn('module_key', $ctx->moduleKeys);
+            }
+
+            $suppliers = \Modules\Admin\Models\AsabSupplier::withoutGlobalScopes()
+                ->where('user_id', $user->id)
+                ->where('status', 'active')
+                ->get(['id', 'company_id']);
+
+            if ($suppliers->isEmpty()) {
+                return $query->whereRaw('1 = 0');
+            }
+
+            return $query->where(function ($outer) use ($suppliers) {
+                foreach ($suppliers as $supplier) {
+                    $outer->orWhere(function ($w) use ($supplier) {
+                        $w->where('payload->supplierId', $supplier->id);
+                        if ($supplier->company_id !== null) {
+                            $w->where('company_id', $supplier->company_id);
+                        }
+                    });
+                }
+            });
+        }
+
+        if ($ctx->roleKey === 'procurement') {
+            $query->where('module_key', 'purchases');
+        }
+
+        if ($ctx->roleKey !== 'accountant') {
+            if ($ctx->moduleKeys !== []) {
+                $query->whereIn('module_key', $ctx->moduleKeys);
+            }
+
             return $query;
         }
 

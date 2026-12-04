@@ -111,6 +111,7 @@ Route::prefix('v1')->group(function () {
         // GDPR / Saudi PDPL self-service (§3.4)
         Route::post('users/me/data-export', [DataPrivacyController::class, 'requestExport']);
         Route::get('users/me/data-export/{jobId}', [DataPrivacyController::class, 'exportStatus']);
+        Route::get('users/me/data-export/{jobId}/download', [DataPrivacyController::class, 'downloadExport']);
         Route::post('users/me/account-deletion-request', [DataPrivacyController::class, 'requestDeletion']);
 
         // ---- Admin (أمين النظام; §6.1) ----
@@ -305,6 +306,7 @@ Route::prefix('v1')->group(function () {
             Route::get('operations/{id}/audit-trail', [OperationController::class, 'auditTrail']);
             // ACC-1.4 attachments panel (POS report / bank statement / aggregator sheets).
             Route::get('operations/{id}/attachments', [OperationController::class, 'attachments']);
+            Route::get('operations/{id}/attachments/{attachmentId}/download', [OperationController::class, 'downloadAttachment']);
             Route::post('operations/{id}/approve', [OperationController::class, 'approve'])->middleware('asab.role:accountant,head');
             Route::post('operations/{id}/reject', [OperationController::class, 'reject'])->middleware('asab.role:accountant,head');
             // Conditional approval is the isConditional flag on final-approve (FE completion request §1.6).
@@ -514,18 +516,18 @@ Route::prefix('v1')->group(function () {
                 Route::get('employees/{id}/shift-custody-statement', [\Modules\Admin\Http\Controllers\Accountant\ShiftCustodyStatementController::class, 'statement']);
                 // «تحميل PDF» on the statement (?format=pdf|xlsx|csv).
                 Route::get('employees/{id}/statement/export', [CompanyExportController::class, 'employeeStatement']);
-                Route::post('employees/{id}/movements', [EmployeeController::class, 'addMovement']);
+                Route::post('employees/{id}/movements', [EmployeeController::class, 'addMovement'])->middleware('asab.idempotency');
                 // ACC-7.3 / STMT-02 / BE-09 «تسوية الرصيد».
                 Route::post('employees/{id}/settle-balance', [EmployeeController::class, 'settleBalance'])->middleware('asab.idempotency');
                 Route::post('employee-settlements', [EmployeeController::class, 'settleBalance'])->middleware('asab.idempotency');
-                Route::post('employee-settlements/{id}/approve', [EmployeeController::class, 'approveSettlement']);
-                Route::post('employee-settlements/{id}/reject', [EmployeeController::class, 'rejectSettlement']);
+                Route::post('employee-settlements/{id}/approve', [EmployeeController::class, 'approveSettlement'])->middleware('asab.idempotency');
+                Route::post('employee-settlements/{id}/reject', [EmployeeController::class, 'rejectSettlement'])->middleware('asab.idempotency');
 
                 // Cash custody (§6.3.11) — filters: brandId, branchId, status.
                 Route::get('cash-custody/export', [CompanyExportController::class, 'cashCustody']);
                 Route::get('cash-custody', [CashCustodyController::class, 'index']);
-                Route::post('cash-custody/{id}/settlement-request', [CashCustodyController::class, 'settlementRequest']);
-                Route::post('cash-custody/{id}/transactions', [CashCustodyController::class, 'addTransaction']);
+                Route::post('cash-custody/{id}/settlement-request', [CashCustodyController::class, 'settlementRequest'])->middleware('asab.idempotency');
+                Route::post('cash-custody/{id}/transactions', [CashCustodyController::class, 'addTransaction'])->middleware('asab.idempotency');
             });
 
             // Reminders (§6.3.12) — accountant + head
@@ -758,6 +760,7 @@ Route::prefix('v1')->group(function () {
                     Route::post('tickets/{id}/reply', [CompanySupportController::class, 'reply']);
                     Route::post('tickets/{id}/close', [CompanySupportController::class, 'close']);
                     Route::post('tickets/{id}/attachments', [CompanySupportController::class, 'addAttachment']);
+                    Route::get('tickets/{id}/attachments/{attachmentId}/download', [CompanySupportController::class, 'downloadAttachment']);
                 });
 
             /*
@@ -792,6 +795,7 @@ Route::prefix('v1')->group(function () {
                     Route::get('sales/kpis', [AccountantCompanyController::class, 'salesKpis']);
                     Route::get('sales/day-completeness', [AccountantCompanyController::class, 'salesDayCompleteness']);
                     Route::get('operations/{id}/attachments', [OperationController::class, 'attachments']);
+                    Route::get('operations/{id}/attachments/{attachmentId}/download', [OperationController::class, 'downloadAttachment']);
                     Route::get('accountant/reminders/export', [CompanyExportController::class, 'remindersExport']);
                     Route::get('accountant/reminders', [PersonalReminderController::class, 'index']);
                     Route::post('accountant/reminders', [PersonalReminderController::class, 'store']);
